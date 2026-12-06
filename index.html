@@ -987,31 +987,62 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   );
 })();
 
-function createMenuPicker(catalog, random = Math.random) {
-  const remainingByFilter = new Map();
-  let lastDish;
+function randomMenuIndex(count) {
+  if (!globalThis.crypto?.getRandomValues) return Math.floor(Math.random() * count);
+  const range = 2 ** 32;
+  const limit = range - range % count;
+  const sample = new Uint32Array(1);
+  // Reject the partial interval so every index has the same chance.
+  do { crypto.getRandomValues(sample); } while (sample[0] >= limit);
+  return sample[0] % count;
+}
+
+function createMenuPicker(catalog, random, storageKey) {
+  const drawnByFilter = new Map();
+  const recentLimit = 6;
+  let recent = [];
+  if (storageKey) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(storageKey));
+      if (Array.isArray(saved?.recent)) recent = saved.recent.slice(0, recentLimit);
+      for (const [key, names] of Object.entries(saved?.drawn || {})) {
+        if (Array.isArray(names)) drawnByFilter.set(key, new Set(names));
+      }
+    } catch { /* A fresh or storage-restricted tab can still draw in memory. */ }
+  }
 
   return function pickMenu(cuisine, category = '전체', drinking = false) {
     const key = [cuisine, category, drinking].join('|');
-    let remaining = remainingByFilter.get(key);
-    if (!remaining?.length) {
-      remaining = catalog.filter(dish =>
-        dish.cuisine === cuisine && (!drinking || dish.drinkingFriendly) &&
-        (category === '전체' || dish.category === category || (category === '고기' && dish.hasMeat))
-      );
-      if (!remaining.length) return null;
-      remainingByFilter.set(key, remaining);
-    }
+    const eligible = catalog.filter(dish =>
+      dish.cuisine === cuisine && (!drinking || dish.drinkingFriendly) &&
+      (category === '전체' || dish.category === category || (category === '고기' && dish.hasMeat))
+    );
+    if (!eligible.length) return null;
 
-    // Draw without replacement. Skip the last ticket when another dish is available.
-    const skip = remaining.length > 1 ? remaining.indexOf(lastDish) : -1;
-    const count = skip === -1 ? remaining.length : remaining.length - 1;
-    let index = Math.floor(random() * count);
-    if (skip !== -1 && index >= skip) index++;
-    lastDish = remaining[index];
-    remaining[index] = remaining[remaining.length - 1];
-    remaining.pop();
-    return lastDish;
+    const drawn = drawnByFilter.get(key) || new Set();
+    let remaining = eligible.filter(dish => !drawn.has(dish.name));
+    if (!remaining.length) {
+      drawn.clear();
+      remaining = eligible;
+    }
+    let pool = remaining.filter(dish => !recent.includes(dish.name));
+    if (!pool.length) {
+      // For a small pool, draw among the least recent half instead of replaying a fixed order.
+      remaining.sort((a, b) => recent.indexOf(b.name) - recent.indexOf(a.name));
+      pool = remaining.slice(0, Math.ceil(remaining.length / 2));
+    }
+    const index = random ? Math.floor(random() * pool.length) : randomMenuIndex(pool.length);
+    const winner = pool[index];
+    drawn.add(winner.name);
+    drawnByFilter.set(key, drawn);
+    recent = [winner.name, ...recent.filter(name => name !== winner.name)].slice(0, recentLimit);
+    if (storageKey) {
+      try {
+        const drawn = Object.fromEntries(Array.from(drawnByFilter, ([key, names]) => [key, [...names]]));
+        sessionStorage.setItem(storageKey, JSON.stringify({ recent, drawn }));
+      } catch { /* Keep the in-memory draw history when storage is unavailable. */ }
+    }
+    return winner;
   };
 }
 </script><script>/* Warp the real sheet as one continuous surface. The source image contains the live
@@ -1294,7 +1325,7 @@ function installReceiptTear(ticket, status, issueButton) {
     { label: '식문화', options: ['한식', '중식', '일식', '양식'] },
     { label: '메뉴 종류', options: ['전체', '밥', '국', '면', '고기'] }
   ];
-  const pickMenu = createMenuPicker(window.MENU_CATALOG);
+  const pickMenu = createMenuPicker(window.MENU_CATALOG, undefined, 'website12.menu-history.v1');
   const selected = [0, 0];
   const drinkingToggle = document.querySelector('#drinking-toggle');
   const noMatch = document.querySelector('#no-match');
@@ -1497,15 +1528,9 @@ function installReceiptTear(ticket, status, issueButton) {
     if (busy) return;
     const settings = columns.map(({ options }, column) => options[selected[column]]);
     const drinking = drinkingToggle.getAttribute('aria-pressed') === 'true';
-    const dish = pickMenu(selected[0], settings[1], drinking);
     if (drinking) settings.push('술자리');
     tear.reset();
     ticket.hidden = true;
-    if (!dish) {
-      noMatch.hidden = false;
-      status.textContent = noMatch.textContent;
-      return;
-    }
     clearNotice();
     busy = true;
     drinkingToggle.disabled = true;
@@ -1517,6 +1542,12 @@ function installReceiptTear(ticket, status, issueButton) {
     status.textContent = '메뉴 발권 중';
     try {
       await Promise.all(wheels.map(({ spin }) => spin()));
+      const dish = pickMenu(selected[0], settings[1], drinking);
+      if (!dish) {
+        noMatch.hidden = false;
+        status.textContent = noMatch.textContent;
+        return;
+      }
       await printTicket(dish, settings.join(' · '));
     } finally {
       document.body.classList.remove('is-busy');
